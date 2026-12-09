@@ -1,0 +1,213 @@
+name: Build MarkText Portable ZIP and PAF (Auto Latest)
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'latest or exact official stable version (e.g. 0.24.0)'
+        type: string
+        default: latest
+      installer_engine:
+        description: Installer engine
+        type: choice
+        options: [custom-nsis, official, both]
+        default: custom-nsis
+      package_revision:
+        description: 'Package revision; increase to r2, r3, etc. for rebuilds'
+        type: string
+        default: r1
+      publish:
+        description: Publish validated packages to GitHub Releases
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: marktext-autolatest
+  cancel-in-progress: false
+jobs:
+  discovery:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      engine: ${{ steps.resolve.outputs.engine }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Offline tests
+        run: python -m unittest discover -s tests -p test_marktext_auto.py -v
+      - name: Resolve official stable release and check duplicate tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_VERSION: ${{ inputs.release_version || 'latest' }}
+          REQUEST_ENGINE: ${{ github.event_name == 'schedule' && (vars.MARKTEXT_SCHEDULED_ENGINE || 'custom-nsis') || inputs.installer_engine || 'custom-nsis' }}
+          REQUEST_REVISION: ${{ github.event_name == 'schedule' && (vars.MARKTEXT_SCHEDULED_REVISION || 'r1') || inputs.package_revision || 'r1' }}
+          REQUEST_PUBLISH: ${{ (github.event_name == 'schedule' && vars.MARKTEXT_SCHEDULED_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        run: python builder/marktext_auto.py discover
+  package:
+    needs: discovery
+    if: needs.discovery.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.discovery.outputs.version }}
+      UPSTREAM_COMMIT: ${{ needs.discovery.outputs.commit }}
+      PACKAGE_REVISION: ${{ needs.discovery.outputs.revision }}
+      ENGINE: ${{ needs.discovery.outputs.engine }}
+      HUSKY: '0'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enable long source paths
+        run: git config --global core.longpaths true
+      - name: Checkout exact official MarkText commit
+        uses: actions/checkout@v4
+        with:
+          repository: marktext/marktext
+          ref: ${{ needs.discovery.outputs.commit }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read upstream toolchain and verify source
+        id: tools
+        run: python builder/marktext_auto.py prepare source "$env:VERSION" "$env:UPSTREAM_COMMIT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+          package_json_file: source/package.json
+          run_install: false
+      - name: Apply original portable path and Crashpad patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force build-report | Out-Null
+          python scripts/patch_marktext_portable.py --root source
+          if ($LASTEXITCODE -ne 0) { throw 'Portable path patch failed' }
+          python scripts/verify_marktext_source.py --root source --output build-report/portable-paths.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Initial portable path verification failed' }
+          python scripts/Disable-Crashpad-For-Test.py --root source
+          if ($LASTEXITCODE -ne 0) { throw 'Crashpad isolation patch failed' }
+          python scripts/Verify-Crashpad-Isolation-Source.py --root source --output build-report/crashpad-isolation.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Crashpad isolation verification failed' }
+          python scripts/Verify-MarkText-PAF-Source.py --root source --output build-report/paf-source-verification.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Final portable source verification failed' }
+      - name: Install frozen upstream dependencies
+        working-directory: source
+        shell: pwsh
+        run: |
+          node --version
+          pnpm --version
+          pnpm install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'Frozen dependency installation failed' }
+      - name: Run upstream Electron and native dependency setup
+        working-directory: source
+        shell: pwsh
+        env:
+          npm_config_user_agent: pnpm
+        run: |
+          pnpm tsx scripts/postinstall.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream postinstall failed' }
+          git diff --exit-code -- package.json packages/desktop/package.json pnpm-lock.yaml
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream manifests or lockfile changed during setup' }
+      - name: Build upstream Windows x64 ZIP
+        working-directory: source
+        shell: pwsh
+        run: |
+          pnpm run build:win:x64
+          if ($LASTEXITCODE -ne 0) { throw 'MarkText compilation failed' }
+          git diff --exit-code -- package.json packages/desktop/package.json pnpm-lock.yaml
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream manifests or lockfile changed during build' }
+          if (-not (Test-Path -LiteralPath "dist/marktext-win-x64-$($env:VERSION).zip")) { throw 'Expected version-specific upstream ZIP missing' }
+          node -p "require('./packages/desktop/node_modules/electron/package.json').version"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot record resolved Electron version' }
+      - name: Reuse existing PAF binary assembler
+        shell: pwsh
+        run: |
+          & .\scripts\Assemble-MarkText-PAF.ps1 -SourceRoot "$PWD\source" -BuilderRoot "$PWD" -OutputRoot "$PWD\binary-release"
+          $z = @(Get-ChildItem binary-release -File -Filter '*.zip')
+          if ($z.Count -ne 1) { throw 'Expected exactly one PAF binary ZIP' }
+          python builder/marktext_auto.py assemble source $z[0].FullName stage/MarkTextPortable "$env:VERSION" "$env:UPSTREAM_COMMIT" "$env:PACKAGE_REVISION"
+          if ($LASTEXITCODE -ne 0) { throw 'Full portable assembly failed' }
+          $vi = (Get-Item stage/MarkTextPortable/App/MarkText/marktext.exe).VersionInfo
+          if ($vi.ProductVersion -notin @($env:VERSION,"$($env:VERSION).0")) { throw "Compiled ProductVersion mismatch: $($vi.ProductVersion)" }
+          Write-Host "Verified compiled ProductVersion $($vi.ProductVersion)"
+      - name: Compile native profile launcher with real application icon
+        shell: cmd
+        run: call builder\compile-marktext-launcher.cmd
+      - name: Produce full portable ZIP
+        run: python builder/marktext_auto.py zip stage/MarkTextPortable "release/MarkTextPortable-v$($env:VERSION)-win64.zip"
+      - name: Generate selected portable installer engines
+        id: paf
+        uses: vhick/Portable-Package-Builder@v1.1.1
+        with:
+          source-dir: stage/MarkTextPortable
+          output-dir: release
+          engine: ${{ needs.discovery.outputs.engine }}
+          running-exe: 'App\MarkText\marktext.exe'
+          package-revision: ${{ needs.discovery.outputs.revision }}
+      - name: Verify exact package names and installer hashes
+        shell: pwsh
+        env:
+          APP_ID: ${{ steps.paf.outputs.app-id }}
+          APP_VERSION: ${{ steps.paf.outputs.app-version }}
+          CUSTOM_FILE: ${{ steps.paf.outputs.custom-installer-file }}
+          CUSTOM_SHA: ${{ steps.paf.outputs.custom-installer-sha256 }}
+          OFFICIAL_FILE: ${{ steps.paf.outputs.official-installer-file }}
+          OFFICIAL_SHA: ${{ steps.paf.outputs.official-installer-sha256 }}
+        run: |
+          if ($env:APP_ID -ne 'MarkTextPortable' -or $env:APP_VERSION -ne "$($env:VERSION).0") { throw 'Installer metadata mismatch' }
+          $expected = @("MarkTextPortable-v$($env:VERSION)-win64.zip")
+          foreach ($e in @('custom-nsis','official')) {
+            if ($env:ENGINE -eq $e -or $env:ENGINE -eq 'both') {
+              $name = "MarkTextPortable_$($env:VERSION).0_$e-$env:PACKAGE_REVISION.paf.exe"
+              $expected += $name
+              if ($e -eq 'custom-nsis') { $file=$env:CUSTOM_FILE; $hash=$env:CUSTOM_SHA } else { $file=$env:OFFICIAL_FILE; $hash=$env:OFFICIAL_SHA }
+              if (-not $file -or (Split-Path $file -Leaf) -cne $name -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing or incorrect $e installer" }
+              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $hash) { throw 'Installer hash mismatch' }
+            }
+          }
+          $actual = @(Get-ChildItem release -File | Where-Object { $_.Name -like '*.zip' -or $_.Name -like '*.paf.exe' } | ForEach-Object Name)
+          if (Compare-Object $expected $actual) { throw 'Unexpected output asset set' }
+          Get-ChildItem release -File | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize
+      - name: Recheck release collision immediately before publishing
+        if: needs.discovery.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.discovery.outputs.tag }}
+        run: |
+          python -c "import sys; sys.path.insert(0,'builder'); import marktext_auto as m, os; repo=os.environ['GITHUB_REPOSITORY']; tag=os.environ['RELEASE_TAG']; assert m.api(f'repos/{repo}/releases/tags/{tag}',True) is None and m.api(f'repos/{repo}/git/ref/tags/{tag}',True) is None, 'Release or tag appeared during build; refusing overwrite'"
+          if ($LASTEXITCODE -ne 0) { throw 'Release collision check failed' }
+      - name: Publish via shared release publisher
+        if: needs.discovery.outputs.publish == 'true'
+        uses: vhick/portable-release-publisher@v1.1.1
+        with:
+          files: |
+            release/*.zip
+            release/*.paf.exe
+          tag: ${{ needs.discovery.outputs.tag }}
+          release-title: MarkText Portable v${{ needs.discovery.outputs.version }} (x64, ${{ needs.discovery.outputs.engine }}, ${{ needs.discovery.outputs.revision }})
+          prune: 'false'
+          dry-run: 'false'
