@@ -97,4 +97,48 @@ class Tests(unittest.TestCase):
             self.assertFalse((stage/'App/MarkText/marktext-user-data').exists()); self.assertTrue((stage/'help.html').is_file()); self.assertTrue((stage/'Other/help.html').is_file())
             self.assertIn('PackageVersion=0.24.0.0',(stage/'App/AppInfo/appinfo.ini').read_text()); self.assertEqual(json.loads((stage/'Other/UPSTREAM.json').read_text())['electron_resolved'],'45.0.1')
 
+    def test_logged_path_regression(self):
+        rel=r'App\MarkText\resources\app.asar.unpacked\node_modules\ced\build\vendor\compact_enc_det\Release\obj\compact_enc_det\compact_enc_det.lib.recipe'
+        old=m.compiler_paths(r'D:\a\MarkText-Portable-Builder\MarkText-Portable-Builder\stage\MarkTextPortable',r'D:\a\MarkText-Portable-Builder\MarkText-Portable-Builder\release',rel,'official')
+        new=m.compiler_paths(r'D:\mt12345678\MarkTextPortable',r'D:\mt12345678\o',rel,'official')
+        self.assertEqual(list(map(m.path_units,old)),[258,277]); self.assertEqual(max(map(m.path_units,new)),228)
+        self.assertLess(max(map(m.path_units,new)),260)
+
+    def test_short_stage_preserves_native_files(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t); stage=root/'MarkTextPortable'; stage.mkdir(); fake_pe(stage/'MarkTextPortable.exe')
+            native=stage/'App/MarkText/resources/app.asar.unpacked/node_modules/ced/build/Release'; native.mkdir(parents=True)
+            (native/'ced.node').write_bytes(b'native'); (native/'example.lib.recipe').write_bytes(b'recipe')
+            (stage/'Data/marktext-user-data').mkdir(parents=True)
+            src,dest=m.short_stage(stage,'both',root)
+            self.assertEqual(src.name,'MarkTextPortable'); self.assertTrue(dest.is_dir())
+            self.assertEqual((src/native.relative_to(stage)/'ced.node').read_bytes(),b'native')
+            self.assertEqual((src/native.relative_to(stage)/'example.lib.recipe').read_bytes(),b'recipe')
+            self.assertTrue((src/'Data/marktext-user-data').is_dir())
+            self.assertTrue((native/'example.lib.recipe').is_file())
+
+    def test_preflight_rejects_overbudget_path(self):
+        with tempfile.TemporaryDirectory() as t:
+            stage=Path(t); (stage/('a'*200)).write_text('retain')
+            with self.assertRaisesRegex(ValueError,'NSIS_PATH_BUDGET'):
+                m.preflight_paths(stage,r'D:\mt12345678\MarkTextPortable',r'D:\mt12345678\o','both')
+            self.assertTrue((stage/('a'*200)).is_file())
+
+    def test_short_stage_rejects_private_data(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t); stage=root/'MarkTextPortable'; (stage/'Data').mkdir(parents=True); fake_pe(stage/'MarkTextPortable.exe')
+            (stage/'Data/settings.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError,'private Data'): m.short_stage(stage,'official',root)
+            self.assertEqual(list(root.iterdir()),[stage])
+
+    def test_short_path_engine_branches(self):
+        self.assertEqual(len(m.compiler_paths(r'D:\mt\MarkTextPortable',r'D:\mt\o','App/file','custom-nsis')),1)
+        self.assertEqual(len(m.compiler_paths(r'D:\mt\MarkTextPortable',r'D:\mt\o','App/file','both')),3)
+        self.assertEqual(m.path_units('a\U0001f600'),3)
+
+    def test_workflow_short_outputs_and_pins(self):
+        workflow=(Path(__file__).resolve().parents[1]/'.github/workflows/build-marktext-autolatest.yml').read_text()
+        for part in ('source-dir: ${{ steps.short.outputs.source }}','output-dir: ${{ steps.short.outputs.dest }}','vhick/Portable-Package-Builder@v1.1.1','vhick/portable-release-publisher@v1.1.1','Copied installer hash mismatch'):
+            self.assertIn(part,workflow)
+
 if __name__=='__main__': unittest.main()

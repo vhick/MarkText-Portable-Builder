@@ -14,7 +14,7 @@ on:
       package_revision:
         description: 'Package revision; increase to r2, r3, etc. for rebuilds'
         type: string
-        default: r1
+        default: r2
       publish:
         description: Publish validated packages to GitHub Releases
         type: boolean
@@ -52,7 +52,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REQUEST_VERSION: ${{ inputs.release_version || 'latest' }}
           REQUEST_ENGINE: ${{ github.event_name == 'schedule' && (vars.MARKTEXT_SCHEDULED_ENGINE || 'custom-nsis') || inputs.installer_engine || 'custom-nsis' }}
-          REQUEST_REVISION: ${{ github.event_name == 'schedule' && (vars.MARKTEXT_SCHEDULED_REVISION || 'r1') || inputs.package_revision || 'r1' }}
+          REQUEST_REVISION: ${{ github.event_name == 'schedule' && (vars.MARKTEXT_SCHEDULED_REVISION || 'r2') || inputs.package_revision || 'r2' }}
           REQUEST_PUBLISH: ${{ (github.event_name == 'schedule' && vars.MARKTEXT_SCHEDULED_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
         run: python builder/marktext_auto.py discover
   package:
@@ -158,12 +158,18 @@ jobs:
         run: call builder\compile-marktext-launcher.cmd
       - name: Produce full portable ZIP
         run: python builder/marktext_auto.py zip stage/MarkTextPortable "release/MarkTextPortable-v$($env:VERSION)-win64.zip"
+      - name: Stage identical payload at short NSIS paths
+        id: short
+        shell: pwsh
+        run: |
+          python builder/marktext_auto.py short-stage stage/MarkTextPortable "$env:ENGINE"
+          if ($LASTEXITCODE -ne 0) { throw 'Short-path packaging preflight failed' }
       - name: Generate selected portable installer engines
         id: paf
         uses: vhick/Portable-Package-Builder@v1.1.1
         with:
-          source-dir: stage/MarkTextPortable
-          output-dir: release
+          source-dir: ${{ steps.short.outputs.source }}
+          output-dir: ${{ steps.short.outputs.dest }}
           engine: ${{ needs.discovery.outputs.engine }}
           running-exe: 'App\MarkText\marktext.exe'
           package-revision: ${{ needs.discovery.outputs.revision }}
@@ -185,7 +191,11 @@ jobs:
               $expected += $name
               if ($e -eq 'custom-nsis') { $file=$env:CUSTOM_FILE; $hash=$env:CUSTOM_SHA } else { $file=$env:OFFICIAL_FILE; $hash=$env:OFFICIAL_SHA }
               if (-not $file -or (Split-Path $file -Leaf) -cne $name -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing or incorrect $e installer" }
-              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $hash) { throw 'Installer hash mismatch' }
+              if (-not $hash -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $hash) { throw 'Installer hash mismatch' }
+              $target = Join-Path (Resolve-Path -LiteralPath release).Path $name
+              if (Test-Path -LiteralPath $target) { throw "Refusing to overwrite $target" }
+              Copy-Item -LiteralPath $file -Destination $target -ErrorAction Stop
+              if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $hash) { throw 'Copied installer hash mismatch' }
             }
           }
           $actual = @(Get-ChildItem release -File | Where-Object { $_.Name -like '*.zip' -or $_.Name -like '*.paf.exe' } | ForEach-Object Name)

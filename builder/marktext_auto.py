@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -9,6 +10,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import tempfile
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -69,7 +71,7 @@ def output(**fields):
 def discover():
     requested=os.environ.get('REQUEST_VERSION','latest').strip()
     engine=os.environ.get('REQUEST_ENGINE') or 'custom-nsis'
-    rev=os.environ.get('REQUEST_REVISION') or 'r1'
+    rev=os.environ.get('REQUEST_REVISION') or 'r2'
     scheduled=os.environ.get('GITHUB_EVENT_NAME')=='schedule'
     publish=os.environ.get('REQUEST_PUBLISH')=='true'
     endpoint='latest' if requested in ('','latest') else 'tags/v'+version(requested)
@@ -172,14 +174,98 @@ def zip_stage(stage,target):
     with zipfile.ZipFile(target) as z:
         if z.testzip(): raise ValueError('ZIP integrity failure')
 
+def compiler_paths(source, dest, relative, engine):
+    """Conservative legacy Win32 path estimates for shared action v1.1.1."""
+    if engine not in ENGINES:
+        raise ValueError('Invalid installer engine')
+    relative = str(relative).replace('/', '\\')
+    paths = []
+    if 'custom-nsis' in ENGINES[engine]:
+        paths.append(ntpath.join(str(source), relative))
+    if 'official' in ENGINES[engine]:
+        isolated = ntpath.join(str(dest), '_upb_work', 'official', 'isolated-source', ntpath.basename(str(source)))
+        paths.append(ntpath.join(isolated, relative))
+        # Official NSIS starts in Other\\Source and uses ..\\..\\App etc.
+        paths.append(ntpath.join(isolated, 'Other', 'Source', '..', '..', relative))
+    return [p.replace('/', '\\') for p in paths]
+
+
+def path_units(value):
+    # MAX_PATH includes the terminating NUL; Windows counts UTF-16 code units.
+    return len(value.encode('utf-16-le')) // 2
+
+
+def preflight_paths(stage, short_source, short_output, engine):
+    longest = (0, '')
+    for item in stage.rglob('*'):
+        if item.is_symlink() or (hasattr(item, 'is_junction') and item.is_junction()):
+            raise ValueError('Unexpected link in staging: ' + str(item))
+        rel = item.relative_to(stage).as_posix()
+        if rel.split('/')[0].casefold() == 'data':
+            if item.is_file():
+                raise ValueError('Refusing to stage private Data')
+            continue  # Data is deliberately excluded by the shared installer.
+        for path in compiler_paths(short_source, short_output, rel, engine):
+            count = path_units(path)
+            longest = max(longest, (count, path))
+            if count >= 260:
+                raise ValueError(f'NSIS_PATH_BUDGET: {count} UTF-16 units (maximum 259 before NUL): {path}. Review native build outputs or shorten the packaging root; no files were removed.')
+    return longest
+
+
+def short_stage(stage, engine, base=None):
+    """Use a fresh shallow real directory, not a mapped drive or symlink."""
+    if stage.name != 'MarkTextPortable' or not (stage/'MarkTextPortable.exe').is_file():
+        raise ValueError('Expected complete MarkTextPortable staging directory')
+    if engine not in ENGINES:
+        raise ValueError('Invalid installer engine')
+    # Hosted Windows runner: its temp drive root is normally D:\\.
+    # Fall back to RUNNER_TEMP if the root is not writable; still enforce budget.
+    if base is None:
+        runner_temp = Path(os.environ['RUNNER_TEMP']).resolve()
+        candidates = [Path(runner_temp.anchor), runner_temp]
+    else:
+        candidates = [Path(base)]
+    errors = []
+    for parent in candidates:
+        try:
+            work = Path(tempfile.mkdtemp(prefix='mt', dir=parent))
+            break
+        except OSError as exc:
+            errors.append(str(exc))
+    else:
+        raise RuntimeError('Cannot create a short installer workspace: ' + '; '.join(errors))
+    source = work / 'MarkTextPortable'
+    dest = work / 'o'
+    try:
+        count, path = preflight_paths(stage, str(source), str(dest), engine)
+        print(f'NSIS_PATH_BUDGET: longest projected path = {count}/259 UTF-16 units: {path}')
+        shutil.copytree(stage, source)
+        dest.mkdir()
+        # Verify the short copy is byte-for-byte equal to the portable ZIP input.
+        original = {x.relative_to(stage).as_posix(): digest(x) for x in stage.rglob('*') if x.is_file()}
+        copied = {x.relative_to(source).as_posix(): digest(x) for x in source.rglob('*') if x.is_file()}
+        if original != copied:
+            raise ValueError('Short-path staging payload mismatch')
+        print(f'Short packaging root: {work}; verified {len(original)} unchanged files')
+        return source, dest
+    except Exception:
+        shutil.rmtree(work)
+        raise
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('discover')
     a=sub.add_parser('prepare'); a.add_argument('root',type=Path); a.add_argument('version'); a.add_argument('commit')
     a=sub.add_parser('assemble'); a.add_argument('root',type=Path); a.add_argument('binary_zip',type=Path); a.add_argument('stage',type=Path); a.add_argument('version'); a.add_argument('commit'); a.add_argument('revision')
     a=sub.add_parser('zip'); a.add_argument('stage',type=Path); a.add_argument('target',type=Path)
+    a=sub.add_parser('short-stage'); a.add_argument('stage',type=Path); a.add_argument('engine',choices=ENGINES)
     args=p.parse_args()
     if args.command=='discover': discover()
     elif args.command=='prepare': prepare(args.root,version(args.version),args.commit)
     elif args.command=='assemble': assemble(args.root,args.binary_zip,args.stage,version(args.version),args.commit,args.revision)
+    elif args.command=='short-stage':
+        source,dest=short_stage(args.stage,args.engine)
+        output(source=source,dest=dest)
     else: zip_stage(args.stage,args.target)
